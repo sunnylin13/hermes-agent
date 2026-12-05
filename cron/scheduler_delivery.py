@@ -887,49 +887,6 @@ def _normalize_deliver_value(deliver) -> str:
 # configured home chat_id (_expand_routing_tokens); ``bot-chat`` is NOT in ``all`` (costs a turn).
 _ROUTING_TOKENS = frozenset({"all"})
 
-# Pseudo-platform: deliver output as a real inbound turn into a profile's "Bot Chat" (not a mirror).
-# ``bot-chat`` = own profile; ``bot-chat:<name>`` = named profile on THIS machine.
-BOT_CHAT_PLATFORM = "bot-chat"
-# Bot Chat is the TUI/Desktop transcript, so its warning policy is display.platforms.tui.
-BOT_CHAT_POLICY_PLATFORM = "tui"
-
-
-def parse_bot_chat_deliver_token(part: str) -> Optional[str]:
-    """``bot-chat[:<name>]`` → ``""`` (own profile), the name, or ``None`` if not a bot-chat
-    token. Token is case-insensitive; the name is normalized later by the profile layer."""
-    raw = (part or "").strip()
-    lowered = raw.lower()
-    if lowered == BOT_CHAT_PLATFORM:
-        return ""
-    prefix = BOT_CHAT_PLATFORM + ":"
-    if lowered.startswith(prefix):
-        return raw[len(prefix):].strip()
-    return None
-
-
-def _resolve_bot_chat_target(job: dict, profile_arg: str) -> Optional[dict]:
-    """Resolve a bot-chat token to a delivery target. ``""`` = own profile (no ``-p`` needed);
-    otherwise the profile must exist locally — cross-machine delivery is intentionally unsupported
-    so same-named profiles on other gateways can never be targeted by accident."""
-    if not profile_arg:
-        return {"platform": BOT_CHAT_PLATFORM, "chat_id": "", "thread_id": None}
-    try:
-        from hermes_cli.profiles import normalize_profile_name, profile_exists
-        canon = normalize_profile_name(profile_arg)
-        if not profile_exists(canon):
-            logger.warning(
-                "Job '%s': bot-chat delivery profile '%s' not found on this "
-                "machine — skipping target",
-                job.get("id", "?"), profile_arg)
-            return None
-        return {"platform": BOT_CHAT_PLATFORM, "chat_id": canon, "thread_id": None}
-    except Exception:
-        logger.warning(
-            "Job '%s': failed to resolve bot-chat profile '%s'", job.get("id", "?"), profile_arg,
-            exc_info=True,
-        )
-        return None
-
 
 def _expand_routing_tokens(part: str) -> list[str]:
     """Expand ``all`` to every home-target platform with a configured chat_id; non-tokens pass
@@ -1922,57 +1879,66 @@ def _deliver_result(
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
     for target in targets:
-        # A failure notice for a platform that hides warning notifications is a suppressed
-        # disposition, not a send; requested (non-failure) results are never gated.
-        from gateway.warning_notifications import warning_notifications_enabled
-        if (for_failure and target["platform"] != BOT_CHAT_PLATFORM
-                and not warning_notifications_enabled(target["platform"], user_cfg)):
-            suppressed_targets += 1
-            continue
-        # Bot Chat owns admission; never concurrently resume a live owner's transcript.
-        if target["platform"] == BOT_CHAT_PLATFORM:
-            bot_chat_error = _deliver_to_bot_chat(job, content, target["chat_id"], for_failure=for_failure)
-            suppressed_targets += job.pop("_notification_all_targets_suppressed", False)
-            receipt = None
-            if bot_chat_error:
-                receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
-                receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
-                if not receipt or receipt["status"] not in ("queued", "claimed"):
-                    delivery_errors.append(bot_chat_error)
-                if receipt and receipt["status"] == "ambiguous":
-                    unverified_targets.append(bot_chat_error)
-            # A queued, claimed or ambiguous send may still arrive; anything else reached nobody.
-            reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
-            continue
-        if target["platform"] in (ROOM_PLATFORM, _inbox.INBOX_PLATFORM):  # local stores, no adapter
-            store_error = (deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
-                           if target["platform"] == ROOM_PLATFORM else _inbox.file_run(job, mirror_text))
-            delivery_errors.extend([store_error] if store_error else [])
-            reached += not store_error
-            continue
-        if target["platform"] == "local":
-            from gateway.session_cron import deliver_to_local_chat
-            from hermes_constants import get_hermes_home
-            local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
-                                                cleaned_delivery_content, diagnostic=for_failure)
-            delivery_errors.extend([local_error] if local_error else [])
-            reached += not local_error
-            continue
+        # Per-target isolation (dual-alert exit): one leg failing — an error string or a
+        # raised transport fault — must never stop the other legs. Faults are logged and
+        # reported with the target that caused them (fi_guards P327 dual-send semantics).
+        target_label = f"{target['platform']}:{target.get('chat_id')}"
+        try:
+            # A failure notice for a platform that hides warning notifications is a suppressed
+            # disposition, not a send; requested (non-failure) results are never gated.
+            from gateway.warning_notifications import warning_notifications_enabled
+            if (for_failure and target["platform"] != BOT_CHAT_PLATFORM
+                    and not warning_notifications_enabled(target["platform"], user_cfg)):
+                suppressed_targets += 1
+                continue
+            # Bot Chat owns admission; never concurrently resume a live owner's transcript.
+            if target["platform"] == BOT_CHAT_PLATFORM:
+                bot_chat_error = _deliver_to_bot_chat(job, content, target["chat_id"], for_failure=for_failure)
+                suppressed_targets += job.pop("_notification_all_targets_suppressed", False)
+                receipt = None
+                if bot_chat_error:
+                    receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
+                    receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
+                    if not receipt or receipt["status"] not in ("queued", "claimed"):
+                        delivery_errors.append(bot_chat_error)
+                    if receipt and receipt["status"] == "ambiguous":
+                        unverified_targets.append(bot_chat_error)
+                # A queued, claimed or ambiguous send may still arrive; anything else reached nobody.
+                reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
+                continue
+            if target["platform"] in (ROOM_PLATFORM, _inbox.INBOX_PLATFORM):  # local stores, no adapter
+                store_error = (deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
+                               if target["platform"] == ROOM_PLATFORM else _inbox.file_run(job, mirror_text))
+                delivery_errors.extend([store_error] if store_error else [])
+                reached += not store_error
+                continue
+            if target["platform"] == "local":
+                from gateway.session_cron import deliver_to_local_chat
+                from hermes_constants import get_hermes_home
+                local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
+                                                    cleaned_delivery_content, diagnostic=for_failure)
+                delivery_errors.extend([local_error] if local_error else [])
+                reached += not local_error
+                continue
 
-        t = _prepare_target_delivery(
-            job, target, adapters=adapters, loop=loop, config=config,
-            notify_delivery=notify_delivery,
-            mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
-        if t is None:
-            continue
-        t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
-        target_errors: list = []
-        delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files,
-            target_errors=target_errors, delivery_errors=delivery_errors,
-            unverified_targets=unverified_targets,
-        )
-        reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+            t = _prepare_target_delivery(
+                job, target, adapters=adapters, loop=loop, config=config,
+                notify_delivery=notify_delivery,
+                mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
+            if t is None:
+                continue
+            t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
+            target_errors: list = []
+            delivered = t.live_adapter_ready and _deliver_via_live_adapter(
+                t, cleaned_delivery_content, media_files,
+                target_errors=target_errors, delivery_errors=delivery_errors,
+                unverified_targets=unverified_targets,
+            )
+            reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+        except Exception as target_exc:
+            logger.exception(
+                "Job '%s': delivery to target %s raised: %s", job["id"], target_label, target_exc)
+            delivery_errors.append(f"delivery to {target_label} raised: {target_exc}")
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
@@ -1997,3 +1963,6 @@ from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (
     _queue_for_live_reconnect, _standalone_send)
 from cron import scheduler_delivery_unloaded as _unloaded
+from cron.scheduler_delivery_botchat import (  # re-exported: the facade stays the import seam
+    BOT_CHAT_PLATFORM, BOT_CHAT_POLICY_PLATFORM, _resolve_bot_chat_target,
+    parse_bot_chat_deliver_token)
