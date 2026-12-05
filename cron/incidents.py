@@ -3,8 +3,11 @@
 The executions ledger records every attempt; this module groups the *failures* into incidents keyed
 by ``(job_id, error signature)`` so the same job failing with the same error does not re-ping the
 operator every run once acknowledged. Lifecycle: ``detected`` → ``alerted`` → ``closed``. The same
-job + same normalized error resolves to the SAME incident id, so a closed incident stays closed
-until the error text changes and mints a new one. ``alerted`` means a failure ping actually reached
+job + same normalized error resolves to the SAME incident id. A ``closed`` (acked) incident is not
+a muzzle for life: repeats while closed are counted, and once the failure has repeated enough times
+or spans enough distinct days the SAME row revives as ``detected`` and alerts again (see
+``upsert_incident``); a successful run ages the ack to ``resolved`` (see
+``close_incidents_for_recovered_job``). ``alerted`` means a failure ping actually reached
 the operator (``alerted_at`` = when the latest one did; the scheduler withholds repeats until
 ``cron.failure_repeat_alert_hours`` have passed). Incidents share ``cron/executions.db`` with
 ``cron.executions`` (one ledger file).
@@ -41,6 +44,12 @@ _FAILURE_TYPE_ORDER = (
 )
 MAX_ERROR_CHARS = 500
 _MAX_SIGNATURE_ERROR_CHARS = 200
+# An ack means "I know about this", not "hide it forever": every repeat while the
+# incident is ``closed`` counts a hit and stamps its day. Once the failure has
+# repeated this many times, or spans this many distinct days, the SAME row revives
+# as ``detected`` and alerts again (the ack only covered the unhealed window).
+REOPEN_AFTER_ACK_HITS = 2
+REOPEN_AFTER_ACK_DAYS = 2
 # Measured durations ("idle for 603s", "retry in 12.5 seconds") differ run to run for the same
 # failure, so they are masked out of the signature. Status codes and other numbers still count.
 _DURATION_RE = re.compile(
@@ -93,6 +102,11 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     # Ledgers created before the alert-once gate lack ``alerted_at``; add it in place.
     add_column_if_missing(conn, "cron_incidents", "alerted_at", "alerted_at TEXT")
+    # Ledgers created before the post-ack re-open gate lack its counters; add in place.
+    add_column_if_missing(conn, "cron_incidents", "post_ack_hits", "post_ack_hits INTEGER DEFAULT 0")
+    add_column_if_missing(conn, "cron_incidents", "post_ack_days", "post_ack_days TEXT DEFAULT ''")
+    add_column_if_missing(conn, "cron_incidents", "reopen_count", "reopen_count INTEGER DEFAULT 0")
+    add_column_if_missing(conn, "cron_incidents", "reopened_at", "reopened_at TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_cron_incidents_job "
         "ON cron_incidents(job_id)"
@@ -153,35 +167,80 @@ def _classify_failure_type(error: str) -> str:
     return "unknown"
 
 
+def _repeat_while_closed(conn, row, incident_id: str, now: str, today: str,
+                         stored_error: str, failure_type: str,
+                         output_file: Optional[str]) -> bool:
+    """One failure repeat landed on an acked (``closed``) incident: count the hit,
+    stamp the day, and decide. Past the gate (``REOPEN_AFTER_ACK_HITS`` repeats or
+    ``REOPEN_AFTER_ACK_DAYS`` distinct days) the SAME row revives as ``detected``
+    (counters reset, ``reopen_count`` +1) and the caller alerts as if it were new;
+    below the gate the ack keeps holding (the incident's unhealed tolerance window).
+    Returns the ``is_new`` semantics for ``upsert_incident``."""
+    hits = int(row["post_ack_hits"] or 0) + 1
+    days = {d for d in (row["post_ack_days"] or "").split(",") if d}
+    days.add(today)
+    if hits >= REOPEN_AFTER_ACK_HITS or len(days) >= REOPEN_AFTER_ACK_DAYS:
+        conn.execute(
+            """UPDATE cron_incidents
+               SET last_seen_at=?, error=?, failure_type=?, output_file=?,
+                   state='detected', post_ack_hits=0, post_ack_days='',
+                   alerted_at=NULL, closed_at=NULL,
+                   reopen_count=reopen_count+1, reopened_at=?
+               WHERE id=?""",
+            (now, stored_error, failure_type, output_file, now, incident_id),
+        )
+        return True
+    conn.execute(
+        """UPDATE cron_incidents
+           SET last_seen_at=?, error=?, failure_type=?, output_file=?,
+               post_ack_hits=?, post_ack_days=?
+           WHERE id=?""",
+        (now, stored_error, failure_type, output_file, hits,
+         ",".join(sorted(days)), incident_id),
+    )
+    return False
+
+
 def upsert_incident(
     job_id: str, error: str, *, job_name: Optional[str] = None, failure_type: Optional[str] = None,
     output_file: Optional[str] = None,
 ) -> tuple[str, bool]:
     """Record (or refresh) the incident for ``job_id`` + ``error``; returns ``(incident_id,
     is_new)``. An existing row for the signature refreshes
-    ``last_seen_at``/``error``/``failure_type``/``output_file`` and keeps its state — a ``closed`` incident stays
-    closed, while a ``resolved`` one (job recovered, then broke the same way again) re-opens as
-    ``detected`` so the operator is alerted once more. A changed error text mints a new incident."""
+    ``last_seen_at``/``error``/``failure_type``/``output_file`` and keeps its state — except:
+    a ``resolved`` one (job recovered, then broke the same way again) re-opens as ``detected``,
+    and a ``closed`` one runs the post-ack re-open gate (``_repeat_while_closed``): repeats are
+    counted and, once the gate trips, the SAME row revives as ``detected`` with ``is_new`` True
+    (never a second row for the same signature). A changed error text mints a new incident."""
     job_id = str(job_id or "")
     sig = _error_signature(job_id, error)
     stored_error = _redact_error(error)
     incident_id = _incident_id(job_id, sig)
-    now = _hermes_now().isoformat()
+    now_dt = _hermes_now()
+    now = now_dt.isoformat()
+    today = now_dt.date().isoformat()
     failure_type = failure_type or _classify_failure_type(error)
     output_file = str(output_file) if output_file is not None else None
 
     with _transaction() as conn:
         row = conn.execute(
-            "SELECT id, state FROM cron_incidents WHERE id=?", (incident_id,)
+            "SELECT id, state, post_ack_hits, post_ack_days FROM cron_incidents WHERE id=?",
+            (incident_id,),
         ).fetchone()
         if row is not None:
+            if row["state"] == "closed":
+                return incident_id, _repeat_while_closed(
+                    conn, row, incident_id, now, today,
+                    stored_error, failure_type, output_file)
             reopen = row["state"] == "resolved"
             conn.execute(
                 """UPDATE cron_incidents
                    SET last_seen_at=?, error=?, failure_type=?, output_file=?,
                        state=CASE WHEN state='resolved' THEN 'detected' ELSE state END,
                        alerted_at=CASE WHEN state='resolved' THEN NULL ELSE alerted_at END,
-                       closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END
+                       closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END,
+                       post_ack_hits=CASE WHEN state='resolved' THEN 0 ELSE post_ack_hits END,
+                       post_ack_days=CASE WHEN state='resolved' THEN '' ELSE post_ack_days END
                    WHERE id=?""",
                 (now, stored_error, failure_type, output_file, incident_id),
             )
@@ -198,8 +257,10 @@ def upsert_incident(
 
 
 def set_incident_state(incident_id: str, state: str) -> bool:
-    """Transition an incident's lifecycle state; return whether it changed. ``closed`` is terminal
-    for that signature (re-open happens by a changed error minting a NEW incident). Unknown states
+    """Transition an incident's lifecycle state; return whether it changed. ``closed``
+    ignores manual transitions (re-opening goes through the post-ack repeat gate in
+    ``upsert_incident`` or a green run's aging in ``close_incidents_for_recovered_job``,
+    never a bare state write). Unknown states
     are rejected (no-op, ``False``). ``alerted`` also stamps ``alerted_at`` — every time, so the
     cooldown reminder (see ``cron.scheduler._upsert_incident_for_failure``) restarts its window."""
     if state not in INCIDENT_STATES:
@@ -240,18 +301,21 @@ def ack_incident(incident_id: str) -> bool:
 
 
 def close_incidents_for_recovered_job(job_id: str) -> int:
-    """Mark every open incident for ``job_id`` ``resolved`` after a successful run; returns how many.
-    Without this the ledger only ever grows: a one-off failure (a config drift skip, a provider
-    outage) stayed ``detected``/``alerted`` forever after the job recovered, so ``hermes cron
-    incidents`` showed dozens of "open" incidents for jobs that had been green for weeks (32 of 32 on
-    one install). ``resolved`` is distinct from the operator's ``closed`` on purpose: a repeat of the
-    same error re-opens a resolved incident and alerts again (see ``upsert_incident``), whereas
-    ``closed`` keeps that signature silent."""
+    """Mark every open incident for ``job_id`` (and every operator ``closed`` ack)
+    ``resolved`` after a successful run; returns how many. Without this the ledger only
+    ever grows: a one-off failure (a config drift skip, a provider outage) stayed
+    ``detected``/``alerted`` forever after the job recovered, so ``hermes cron
+    incidents`` showed dozens of "open" incidents for jobs that had been green for weeks
+    (32 of 32 on one install). Aging a ``closed`` ack along with the open states is the
+    point: the ack acknowledged the failure while it was unhealed, not forever — once
+    the job has run green, a repeat of the same error is a NEW event and alerts
+    immediately (a resolved incident re-opens on the next ``upsert_incident``)."""
     now = _hermes_now().isoformat()
     with _transaction() as conn:
         cursor = conn.execute(
-            """UPDATE cron_incidents SET state='resolved', closed_at=?
-               WHERE job_id=? AND state IN ('detected', 'alerted')""",
+            """UPDATE cron_incidents SET state='resolved', closed_at=?,
+                                          post_ack_hits=0, post_ack_days=''
+               WHERE job_id=? AND state IN ('detected', 'alerted', 'closed')""",
             (now, str(job_id or "")),
         )
         return int(cursor.rowcount or 0)

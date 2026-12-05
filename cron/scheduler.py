@@ -360,19 +360,27 @@ def _upsert_incident_for_failure(
     job: dict, error: str, *, output_file: Optional[Any] = None, failure_type: Optional[str] = None
 ) -> tuple[bool, Optional[str]]:
     """Record a durable failure incident (grouped by job + error signature). Returns
-    ``(withheld, incident_id)``; withheld=True when the signature's incident is already ``closed``
-    (operator ack) or ``alerted`` inside the ``cron.failure_repeat_alert_hours`` cooldown (a ping
-    already went out) -> suppress the per-run ping. Store errors log at debug; the caller delivers
+    ``(withheld, incident_id)``; withheld=True when the signature's incident is ``closed``
+    (operator ack) and still inside its tolerance window, or ``alerted`` inside the
+    ``cron.failure_repeat_alert_hours`` cooldown (a ping already went out) -> suppress the
+    per-run ping. An ack whose repeats tripped the re-open gate (see
+    ``cron.incidents.upsert_incident``) comes back ``detected``: that beat alerts, it is
+    never withheld.
+    Store errors log at debug; the caller delivers
     as if none existed."""
     try:
         from cron.incidents import get_incident, upsert_incident
 
-        incident_id, _is_new = upsert_incident(
+        incident_id, is_new = upsert_incident(
             job["id"], str(error or ""), job_name=job.get("name"),
             output_file=output_file, failure_type=failure_type)
         incident = get_incident(incident_id)
         state = incident.get("state") if incident else None
-        withheld = state == "closed" or (state == "alerted" and _repeat_alert_withheld(incident))
+        # A re-opened ack arrives as a fresh ``detected`` row (is_new from the gate):
+        # it alerts like any new incident, cooldown and all.
+        reopened = bool(is_new) and state == "detected"
+        withheld = not reopened and (
+            state == "closed" or (state == "alerted" and _repeat_alert_withheld(incident)))
         return withheld, incident_id
     except Exception as exc:
         logger.debug(
@@ -382,8 +390,9 @@ def _upsert_incident_for_failure(
 
 
 def _resolve_incidents_for_recovered_job(job: dict) -> None:
-    """Best-effort: a successful run marks the job's open incidents ``resolved`` (never touches an
-    operator ``closed`` ack). Store errors log at debug; delivery is unaffected."""
+    """Best-effort: a successful run marks the job's open incidents ``resolved``, aging an
+    operator ``closed`` ack along with them (the ack covered the unhealed window; a repeat
+    after a green run is a new event and alerts). Store errors log at debug; delivery is unaffected."""
     try:
         from cron.incidents import close_incidents_for_recovered_job
 
@@ -3037,7 +3046,8 @@ def _deliver_crash_failure(
 ) -> tuple[Optional[str], str]:
     """Failure notice for a run that raised out of run_job. Returns (delivery_error, outcome)."""
     normalized_deliver = _normalize_deliver_value(_delivery_lane_value(job, for_failure=True))
-    # Same ack gate as the normal failure delivery: acked signatures stay silent here too.
+    # Same ack gate as the normal failure delivery: acked signatures stay silent here too
+    # (a re-opened incident clears the gate upstream and alerts through this path as well).
     incident_acked, failure_incident_id = _upsert_incident_for_failure(job, err_text)
     if incident_acked:
         return None, "suppressed_acked"

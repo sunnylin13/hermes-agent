@@ -1,9 +1,10 @@
-"""A successful run resolves the job's open incidents; the same error afterwards re-opens them.
+"""A successful run resolves the job's incidents; the same error afterwards re-opens them.
 
 The ledger only ever grew: a one-off failure (drift skip, provider outage) stayed ``detected``/``alerted``
 after the job had been green for weeks, so ``hermes cron incidents`` listed 32 "open" incidents on an
-install whose every job was healthy. ``resolved`` is auto and re-openable; ``closed`` is the operator's
-ack and stays silent.
+install whose every job was healthy. ``resolved`` is auto and re-openable, and a green run AGES the
+operator's ``closed`` ack into ``resolved`` too: the ack covered the unhealed window, so a repeat
+after the job healed is a new event that alerts immediately.
 """
 import sys
 from pathlib import Path
@@ -40,12 +41,14 @@ def test_successful_run_resolves_open_incidents_and_a_repeat_reopens_them(monkey
     assert inc.get_incident(inc_id)["closed_at"] is None
 
 
-def test_operator_ack_survives_a_successful_run(monkeypatch, tmp_path):
+def test_a_successful_run_ages_the_operator_ack(monkeypatch, tmp_path):
+    """The ack acknowledged the failure while it was unhealed, not forever: a green run
+    ages ``closed`` to ``resolved``, so the same error afterwards is a new event."""
     inc = _point_db(monkeypatch, tmp_path)
     inc_id, _ = inc.upsert_incident("job-1", "known flaky")
     inc.ack_incident(inc_id)
 
-    assert inc.close_incidents_for_recovered_job("job-1") == 0
-    assert inc.get_incident(inc_id)["state"] == "closed"
+    assert inc.close_incidents_for_recovered_job("job-1") == 1
+    assert inc.get_incident(inc_id)["state"] == "resolved"
     _, reopened = inc.upsert_incident("job-1", "known flaky")
-    assert reopened is False and inc.get_incident(inc_id)["state"] == "closed"
+    assert reopened is True and inc.get_incident(inc_id)["state"] == "detected"
